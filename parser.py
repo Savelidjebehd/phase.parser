@@ -6478,6 +6478,7 @@ async def _ad_camp_view(call, a):
     rows = [
         [("⏸ Выключить" if k["enabled"] else "▶️ Включить", f"ad_camp_tgl:{i}")],
         [("📝 Тексты", f"ad_tpls:{i}:0"), ("💬 Чаты", f"ad_kc:{i}:0:0"), ("👤 Аккаунты", f"ad_ka:{i}:0")],
+        [("🚪 Вступить в чаты кампании", f"ad_cjoin:{i}")],
         [((AD_DAYS_RU[d] + ("✅" if days[d] == "1" else "⬜")), f"ad_day:{i}:{d}") for d in range(7)],
         [("⚙️ Лимиты и часы", f"ad_cfg:k:{i}"), ("✏️ Название", f"ad_camp_ren:{i}")],
         [("📋 Посты", f"ad_posts:camp:{i}:0"), ("🚀 Опубликовать 1 пост сейчас", f"ad_camp_now:{i}")],
@@ -6604,6 +6605,98 @@ async def _ad_camp_acc_toggle(call, a):
     else:
         _ad_exec("INSERT OR IGNORE INTO ad_campaign_accounts VALUES(?,?)", (i, x))
     await _ad_camp_accs(call, [str(i)])
+
+
+@_ad_route("ad_cjoin")
+async def _ad_camp_join_menu(call, a):
+    i = int(a[0])
+    camp = _ad_one("SELECT * FROM ad_campaigns WHERE id=?", (i,))
+    if not camp:
+        return "Кампания не найдена"
+    accs = _ad_all(
+        "SELECT a.* FROM ad_accounts a JOIN ad_campaign_accounts ca ON ca.account_id=a.id "
+        "WHERE ca.campaign_id=? ORDER BY a.id", (i,))
+    chats_count = _ad_one(
+        "SELECT COUNT(*) c FROM ad_campaign_chats WHERE campaign_id=?", (i,))["c"]
+    if not accs:
+        return "В кампанию ещё не добавлены аккаунты"
+    if not chats_count:
+        return "В кампанию ещё не добавлены чаты"
+    rows = [[("🚪 Вступить всеми аккаунтами", f"ad_cjoin_go:{i}:0")]]
+    rows.extend([[(f"{_ad_icon_acc(x)} {ad_acc_label(x)}", f"ad_cjoin_go:{i}:{x['id']}")] for x in accs])
+    rows.append([("◀️ К кампании", f"ad_camp_v:{i}")])
+    await _ad_show(
+        call,
+        f"🚪 <b>Вступление в чаты кампании</b>\n\n"
+        f"Чатов: <b>{chats_count}</b> · аккаунтов: <b>{len(accs)}</b>\n"
+        "Выберите: все аккаунты кампании или один конкретный аккаунт. "
+        "Уже состоящие в чате повторно вступать не будут.",
+        rows)
+
+
+@_ad_route("ad_cjoin_go")
+async def _ad_camp_join_run(call, a):
+    i, selected_acc = int(a[0]), int(a[1])
+    camp = _ad_one("SELECT * FROM ad_campaigns WHERE id=?", (i,))
+    if not camp:
+        return "Кампания не найдена"
+    chats = _ad_all(
+        "SELECT c.* FROM ad_chats c JOIN ad_campaign_chats cc ON cc.chat_id=c.id "
+        "WHERE cc.campaign_id=? ORDER BY c.id", (i,))
+    if selected_acc:
+        accs = _ad_all(
+            "SELECT a.* FROM ad_accounts a JOIN ad_campaign_accounts ca ON ca.account_id=a.id "
+            "WHERE ca.campaign_id=? AND a.id=?", (i, selected_acc))
+    else:
+        accs = _ad_all(
+            "SELECT a.* FROM ad_accounts a JOIN ad_campaign_accounts ca ON ca.account_id=a.id "
+            "WHERE ca.campaign_id=? ORDER BY a.id", (i,))
+    if not accs:
+        return "Выбранный аккаунт не найден среди аккаунтов кампании"
+    if not chats:
+        return "В кампанию ещё не добавлены чаты"
+
+    target = "всеми аккаунтами" if not selected_acc else html.escape(ad_acc_label(accs[0]))
+    await safe_edit(call, f"⏳ Вступаю в чаты кампании {target}…", None)
+    joined = already = failed = 0
+    details = []
+    for acc in accs:
+        acc_failed = False
+        for chat in chats:
+            res = await ad_check_chat(chat["id"], acc["id"], join=True)
+            note = res.get("note") or "неизвестный результат"
+            if res.get("member"):
+                # Учтём отдельно уже состоявших и только что вступивших по заметке до/после.
+                if "не состоит" in note or "ещё не вступил" in note:
+                    failed += 1
+                else:
+                    joined += 1
+            else:
+                failed += 1
+            if "FloodWait" in note:
+                details.append(f"⚠️ {html.escape(ad_acc_label(acc))}: {html.escape(note)}")
+                acc_failed = True
+                break
+            if not res.get("member"):
+                details.append(
+                    f"• {html.escape(ad_acc_label(acc))} → "
+                    f"{html.escape(chat.get('title') or chat['link'])}: {html.escape(note[:100])}")
+            await asyncio.sleep(2)
+        if acc_failed:
+            continue
+
+    total = len(accs) * len(chats)
+    summary = (
+        "🚪 <b>Результат вступления</b>\n\n"
+        f"Аккаунтов: {len(accs)} · чатов: {len(chats)} · всего проверок: {total}\n"
+        f"Успешно состоят/вступили: <b>{joined}</b> · проблем: <b>{failed}</b>"
+    )
+    if details:
+        summary += "\n\n" + "\n".join(details[:20])
+        if len(details) > 20:
+            summary += f"\n…и ещё {len(details) - 20} проблем."
+    summary += "\n\nПовторный запуск безопасен: уже вступившие аккаунты не вступают заново."
+    await _ad_show(call, summary, [[("◀️ К кампании", f"ad_camp_v:{i}")]])
 
 
 # ── Тексты (шаблоны) ───────────────────────────────────────────
